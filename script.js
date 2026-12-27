@@ -4,6 +4,162 @@
    ========================================================================== */
 
 const WHATSAPP_NUMBER = "923451530536";
+const SUPABASE_URL = "https://nhltyxriumvhxgyrbqea.supabase.co";
+const SUPABASE_KEY = "sb_publishable_i0xwOwquilUaX2HH41upeg_dBj_eXV0";
+
+const supabaseClient =
+  typeof window !== "undefined" && window.supabase
+    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY)
+    : null;
+
+async function ensureCustomerSession() {
+  if (!supabaseClient) return null;
+  try {
+    const { data: sessionData } = await supabaseClient.auth.getSession();
+    if (sessionData?.session?.user) {
+      return sessionData.session.user;
+    }
+    const { data: anonData, error } = await supabaseClient.auth.signInAnonymously();
+    if (error) {
+      console.warn("Supabase anonymous auth:", error.message);
+      return null;
+    }
+    return anonData?.user || null;
+  } catch (err) {
+    console.warn("Supabase auth error:", err);
+    return null;
+  }
+}
+
+async function loadCatalogFromSupabase() {
+  if (!supabaseClient) return;
+  try {
+    const [catRes, prodRes] = await Promise.all([
+      supabaseClient
+        .from("categories")
+        .select("id, slug, name_en, name_ur, display_order")
+        .order("display_order", { ascending: true }),
+      supabaseClient
+        .from("products")
+        .select("id, category_id, slug, title_en, title_ur, description_en, description_ur, image_url, specs_en, specs_ur, is_available, categories(slug, name_en, name_ur)")
+        .eq("is_available", true)
+        .order("id", { ascending: true })
+    ]);
+
+    if (catRes.error) {
+      console.warn("Supabase categories fetch:", catRes.error.message);
+    }
+    if (prodRes.error) {
+      console.warn("Supabase products fetch:", prodRes.error.message);
+      return;
+    }
+
+    if (Array.isArray(prodRes.data) && prodRes.data.length > 0) {
+      const mapped = prodRes.data.map((row) => ({
+        id: String(row.id),
+        category: row.categories?.slug || "interior",
+        image: row.image_url || "images/complete-interior.jpg",
+        title: {
+          ur: row.title_ur || row.title_en || "ووڈ ڈیزائن",
+          en: row.title_en || "Wood Design"
+        },
+        catLabel: {
+          ur: row.categories?.name_ur || row.categories?.name_en || "ڈیزائن",
+          en: row.categories?.name_en || "Design"
+        },
+        desc: {
+          ur: row.description_ur || row.description_en || "",
+          en: row.description_en || ""
+        },
+        specs: {
+          ur: Array.isArray(row.specs_ur) ? row.specs_ur : [],
+          en: Array.isArray(row.specs_en) ? row.specs_en : []
+        }
+      }));
+      galleryItems.splice(0, galleryItems.length, ...mapped);
+      renderGallery(currentFilter);
+    }
+  } catch (err) {
+    console.warn("Supabase catalog error:", err);
+  }
+}
+
+async function submitOrderToSupabase(d) {
+  if (!supabaseClient) return { ok: false, error: "Supabase client unavailable" };
+  try {
+    const user = await ensureCustomerSession();
+    if (!user) {
+      return { ok: false, error: "Customer auth session unavailable (enable Anonymous Sign-Ins or login)" };
+    }
+
+    const { data: orderRow, error: orderErr } = await supabaseClient
+      .from("orders")
+      .insert([
+        {
+          user_id: user.id,
+          customer_name: d.name,
+          customer_phone: d.phone,
+          area: d.area,
+          status: "pending",
+          notes: d.notes,
+          language: currentLang
+        }
+      ])
+      .select("id")
+      .single();
+
+    if (orderErr) {
+      console.warn("Supabase orders insert:", orderErr.message);
+      return { ok: false, error: orderErr.message };
+    }
+
+    const orderItems = [];
+    if (d.doors && !d.doors.includes("0")) {
+      orderItems.push({ order_id: orderRow.id, item_title: "Wooden Doors", dimensions: d.doors, quantity: 1 });
+    }
+    if (d.kitchen && !d.kitchen.toLowerCase().includes("not needed") && !d.kitchen.includes("ضرورت نہیں")) {
+      orderItems.push({ order_id: orderRow.id, item_title: "Kitchen Design", dimensions: d.kitchen, quantity: 1 });
+    }
+    if (d.wardrobe && d.wardrobe !== "-") {
+      orderItems.push({ order_id: orderRow.id, item_title: "Wardrobe Design", dimensions: d.wardrobe, quantity: 1 });
+    }
+    if (d.media && d.media !== "-") {
+      orderItems.push({ order_id: orderRow.id, item_title: "Media Wall", dimensions: d.media, quantity: 1 });
+    }
+    d.checkedTypes.forEach((workType) => {
+      orderItems.push({ order_id: orderRow.id, item_title: workType, dimensions: "Custom", quantity: 1 });
+    });
+
+    if (orderItems.length === 0) {
+      orderItems.push({ order_id: orderRow.id, item_title: "General Woodwork Estimate", dimensions: "Custom", quantity: 1, notes: d.notes });
+    }
+
+    const { error: itemsErr } = await supabaseClient.from("order_items").insert(orderItems);
+    if (itemsErr) {
+      console.warn("Supabase order_items insert:", itemsErr.message);
+      return { ok: false, error: itemsErr.message };
+    }
+
+    return { ok: true, orderId: orderRow.id };
+  } catch (err) {
+    console.warn("Supabase order error:", err);
+    return { ok: false, error: String(err) };
+  }
+}
+async function saveToSupabase(table, payload) {
+  if (!supabaseClient) return { ok: false, error: "Supabase client unavailable" };
+  try {
+    const { error } = await supabaseClient.from(table).insert([payload]);
+    if (error) {
+      console.warn(`Supabase insert (${table}):`, error.message);
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    console.warn(`Supabase error (${table}):`, err);
+    return { ok: false, error: String(err) };
+  }
+}
 
 const translations = {
   ur: {
@@ -761,6 +917,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (saved === "en" || saved === "ur") initialLang = saved;
   } catch (_) {}
   applyLanguage(initialLang);
+  loadCatalogFromSupabase();
 
   // Mobile Menu
   const menuToggle = document.getElementById("menuToggle");
@@ -809,9 +966,11 @@ document.addEventListener("DOMContentLoaded", () => {
   if (estForm) {
     estForm.addEventListener("input", updateEstimateSummary);
     estForm.addEventListener("change", updateEstimateSummary);
-    estForm.addEventListener("submit", (e) => {
+    estForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const d = getEstimateData();
+      const estStatus = document.getElementById("estimateStatus");
+
       const msg =
         currentLang === "ur"
           ? `*آن لائن تخمینہ کی درخواست — مظہر محمود ووڈ ورکس*\n\n` +
@@ -837,18 +996,36 @@ document.addEventListener("DOMContentLoaded", () => {
             `• *Additional Requirements:* ${d.notes}\n\n` +
             `_Note: Final prices depend on measurements, materials, and design._`;
 
-      window.open(
-        `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`,
-        "_blank",
-        "noopener,noreferrer"
-      );
+      const waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(msg)}`;
+      // Open WhatsApp synchronously inside user gesture so mobile/desktop popup blockers do not block it
+      window.open(waUrl, "_blank", "noopener,noreferrer");
+
+      if (estStatus) {
+        estStatus.textContent =
+          currentLang === "ur"
+            ? "درخواست محفوظ کی جا رہی ہے..."
+            : "Saving your estimate request...";
+      }
+
+      const orderRes = await submitOrderToSupabase(d);
+      if (estStatus) {
+        const linkText = currentLang === "ur" ? "واٹس ایپ کھولیں" : "Open WhatsApp";
+        const statusMsg = orderRes.ok
+          ? currentLang === "ur"
+            ? `آرڈر #${orderRes.orderId} محفوظ ہو گیا ہے!`
+            : `Order #${orderRes.orderId} saved successfully!`
+          : currentLang === "ur"
+            ? "آپ کی درخواست واٹس ایپ کے لیے تیار ہے۔"
+            : "Your estimate request is ready for WhatsApp.";
+        estStatus.innerHTML = `${statusMsg} <a href="${waUrl}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">${linkText}</a>`;
+      }
     });
   }
 
   // Contact inquiry form -> WhatsApp
   const contactForm = document.getElementById("contactForm");
   if (contactForm) {
-    contactForm.addEventListener("submit", (e) => {
+    contactForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = document.getElementById("cName").value.trim();
       const phone = document.getElementById("cPhone").value.trim();
@@ -860,14 +1037,21 @@ document.addEventListener("DOMContentLoaded", () => {
           ? `*کسٹمر پیغام — مظہر محمود ووڈ ورکس*\n• نام: ${name}\n• فون: ${phone}\n• پیغام: ${message}`
           : `*Customer Inquiry — Mazhar Mehmood Wood Works*\n• Name: ${name}\n• Phone: ${phone}\n• Message: ${message}`;
 
-      window.open(
-        `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waMsg)}`,
-        "_blank",
-        "noopener,noreferrer"
-      );
+      const waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waMsg)}`;
+      window.open(waUrl, "_blank", "noopener,noreferrer");
 
-      status.textContent =
-        currentLang === "ur"
+      const dbRes = await saveToSupabase("inquiries", {
+        name,
+        phone,
+        message,
+        language: currentLang
+      });
+
+      status.textContent = dbRes.ok
+        ? currentLang === "ur"
+          ? "آپ کا پیغام محفوظ ہو گیا ہے اور واٹس ایپ کے لیے تیار ہے!"
+          : "Your inquiry has been saved and is ready to send on WhatsApp!"
+        : currentLang === "ur"
           ? "آپ کا پیغام واٹس ایپ کے لیے تیار ہے!"
           : "Your inquiry is ready to send on WhatsApp!";
       contactForm.reset();
